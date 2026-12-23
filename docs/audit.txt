@@ -1,0 +1,624 @@
+# Технічний аудит SoundDL — Stage 3 (Foundation) і Stage 4 (Spotify Metadata Engine)
+
+**Дата:** 2026-12-23  
+**Об’єкт:** [`Devayzer/soundage`](https://github.com/Devayzer/soundage), гілка `main`, commit `ebc679a497832a7602c52f59e2a0d8cdb11b3cfa`  
+**Режим:** лише читання. Файли, Git-стан, гілки й налаштування не змінювалися; `git status` до і після аудиту чистий.
+
+---
+
+## 1. Executive Summary
+
+**Загальний вердикт: FAIL.**
+
+| Компонент | Статус |
+|---|---|
+| Stage 3 Foundation як host-agnostic бібліотека | **PASS WITH WARNINGS** |
+| Stage 3 Host Integration із реальним Soundage | **FAIL / BLOCKED** |
+| Stage 4 Spotify Metadata Engine | **FAIL** |
+| Готовність до Stage 5 | **Ні, без виправлень переходити не можна** |
+
+Добра частина: конфігурація строго валідується, lifecycle має коректну базову state machine, URL parser добре захищений від сторонніх хостів, Spotify-клієнт використовує актуальні endpoint-и `/items` і поточні обмеження, моделі сумісні з `TrackMetadata`, нормалізатор зберігає позиції пропущених playlist-елементів, Spotify зареєстрований лише як `MetadataProvider`. Усі 193 тести проходять, mypy strict чистий, `pip check` чистий.
+
+Але успішні тести **не підтверджують готовність**: незалежні read-only проби виявили реальні дефекти, яких немає у тестовому наборі. Головні:
+
+1. **Немає реального Soundage host.** Репозиторій містить лише SoundDL-модуль, тести й документацію; [`main.py`](<D:/Users/EV-06-03/Desktop/soundage/main.py>) має 0 байт. Немає роутера, OAuth callback-маршруту, бази даних, Library, реального `HostServices`. Інтеграція залишається контрактною, а не фактичною.
+2. **`disconnect()` може повідомити про успіх, не видаливши токени з `SecretStore`.** Якщо `delete()` кидає помилку, вона ковтається; наступний `get_access_token()` знову читає збережений токен і успішно його використовує.
+3. **Single-flight refresh неповний:** одночасні 401 від кількох запитів запускають окремий примусовий refresh для кожного запиту.
+4. **Після повторного 401 токени не інвалідуються:** кожен новий виклик знову робить refresh і два API-запити.
+5. **Автоматичний retry POST-запитів до token endpoint** може повторно використати одноразовий authorization code або застарілий refresh token після обриву мережі.
+6. **Jitter у production вимкнений за замовчуванням:** без явно переданого RNG затримки детерміновані — 0.5, 1.0, 2.0, 4.0 с.
+
+Критичних RCE/SSRF-уразливостей або активного логування access/refresh-токенів у коді не знайдено. Однак є HIGH-блокери безпеки життєвого циклу токенів і HIGH-блокер реальної інтеграції.
+
+---
+
+## 2. Стан репозиторію
+
+Перевірено фактичний checkout, який збігається з `origin/main`:
+
+- гілка: `main`, tracking `origin/main`;
+- HEAD: `ebc679a497832a7602c52f59e2a0d8cdb11b3cfa`;
+- commit: `add sounddl`, автор `Devayzer`, дата `2026-12-23T15:37:15+02:00`;
+- **64 tracked-файли**;
+- `git status --porcelain --untracked-files=all` — порожній до і після перевірок;
+- `origin/main` вказує на той самий commit, що й локальний HEAD.
+
+Фактична верхньорівнева структура:
+
+- `docs/sounddl/` — усі шість документів: `SOUNDDL_ARCHITECTURE.md`, `SOUNDDL_FILE_STRUCTURE.md`, `SOUNDDL_DATABASE.md`, `SOUNDDL_API.md`, `SOUNDDL_IMPLEMENTATION_PLAN.md`, `STAGE1_COMPATIBILITY_REPORT.md`;
+- `modules/sounddl/` — 33 імпортовані модулі: config, core, providers, runtime, bootstrap, Spotify-пакет із resolvers;
+- `tests/sounddl/` — 14 тестових файлів; 193 тести;
+- `config/sounddl.ini`, `config/sounddl.providers.ini`;
+- `pyproject.toml`;
+- `main.py` — **0 байт**;
+- жодного коду застосунку Soundage: немає FastAPI-роутера, авторизації, БД, Library, фонових воркерів або WebSocket.
+
+Це збігається з приміткою в [`bootstrap.py:3-6`](<D:/Users/EV-06-03/Desktop/soundage/modules/sounddl/bootstrap.py#L3-L6>) і з D-1 у [`SOUNDDL_ARCHITECTURE.md:1686`](<D:/Users/EV-06-03/Desktop/soundage/docs/sounddl/SOUNDDL_ARCHITECTURE.md#L1686>), але суперечить будь-якому твердженню про завершену інтеграцію з реальним Soundage.
+
+### Середовище
+
+- Python **3.14.7** у `.venv`;
+- `pydantic 2.14.4`, `httpx 0.29.0`;
+- `pytest 9.2.0`, `pytest-asyncio 1.5.0`, `mypy 1.20.2`;
+- `pip check`: **No broken requirements found**;
+- сам пакет `soundage-sounddl-foundation` у `.venv` не встановлений; тести працюють через `pythonpath = ["."]` з `pyproject.toml`.
+
+---
+
+## 3. Результати Stage 3 Audit
+
+### 3.1 Configuration — PASS WITH MINOR WARNINGS
+
+Перевірено [`config/loader.py`](<D:/Users/EV-06-03/Desktop/soundage/modules/sounddl/config/loader.py>), [`config/settings.py`](<D:/Users/EV-06-03/Desktop/soundage/modules/sounddl/config/settings.py>), [`config/provider_settings.py`](<D:/Users/EV-06-03/Desktop/soundage/modules/sounddl/config/provider_settings.py>):
+
+- Pydantic-моделі строгі: `extra="forbid"`, `frozen=True`, `allow_inf_nan=False`, `str_strip_whitespace=True` — коректно.
+- Невідомі секції та параметри INI відхиляються; `[DEFAULT]` також відхиляється.
+- Загальний конфіг підтримує `${VAR}`; відсутні змінні дають `ConfigEnvironmentError` лише з іменами змінних, без значень.
+- Provider-конфіг дозволяє відсутні `${VAR}` ставати порожніми значеннями; потім `configuration_problems()` повертає `client_id`/`client_secret`. Це відповідає вимозі «не валити решту модуля».
+- `SecretStr` використовується для `client_secret` і `api_key`; `ConfigValidationError` містить лише `loc`, `msg`, `type`, без входів-значень.
+- Діапазони, взаємозалежності (`heartbeat` vs `lease`, matching thresholds, ваги) перевіряються.
+- Redaction у [`redaction.py`](<D:/Users/EV-06-03/Desktop/soundage/modules/sounddl/core/redaction.py>) працює для більшості секретів, але **не покриває OAuth `code` і `state`** — окремий дефект AUD-09.
+- Розбіжність із документацією: [`SOUNDDL_ARCHITECTURE.md:1591`](<D:/Users/EV-06-03/Desktop/soundage/docs/sounddl/SOUNDDL_ARCHITECTURE.md#L1591>) обіцяє warning при розбіжності `main.auto_import` і `library.auto_import`; код повертає `effective_auto_import`, але warning не логує.
+
+### 3.2 Runtime — PASS у межах поточної реалізації
+
+[`runtime.py`](<D:/Users/EV-06-03/Desktop/soundage/modules/sounddl/runtime.py>) має коректну базову state machine:
+
+- `CREATED → STARTING → RUNNING → STOPPING → STOPPED`;
+- start одноразовий; повторний start із `RUNNING` дає `InvalidLifecycleTransitionError`;
+- `stop()` ідемпотентний для `STOPPED`, але заборонений із `CREATED`;
+- `asyncio.Lock` захищає перевірку стану й перехід;
+- `is_running`, `started_at`, `stopped_at` доступні.
+
+Обмеження:
+
+- `start()` зараз не виконує асинхронної роботи: одразу після `STARTING` встановлюється `RUNNING`. Помилки старту компонентів, rollback у `STOPPING` і частковий старт не перевіряються, бо перевіряти поки нічого.
+- [`bootstrap.register()`](<D:/Users/EV-06-03/Desktop/soundage/modules/sounddl/bootstrap.py#L60-L91>) реєструє `runtime.start`, `runtime.stop` і за наявності `provider.aclose`. Це тестується, але реального виклику з хоста немає.
+- Немає захисту від помилки всередині shutdown-hook: якщо `provider.aclose()` кине виняток, поведінка залежить від host lifecycle. Це не перевірено інтеграційним тестом.
+
+### 3.3 Host Integration — FAIL (BLOCKED)
+
+[`HostServices`](<D:/Users/EV-06-03/Desktop/soundage/modules/sounddl/core/host.py#L45-L58>) містить лише:
+
+- `lifecycle`;
+- `logger_factory`;
+- `clock`;
+- `secret_store`.
+
+Це коректні, добре типізовані протоколи. Але:
+
+- немає реального host-коду й реальних адаптерів;
+- `main.py` порожній, отже немає жодного production-виклику `bootstrap.register`;
+- немає OAuth callback-маршруту, який приймав би `code` і `state`;
+- немає `HostAuth`, транзакційної БД, `HostLibraryGateway`, роутера, WebSocket — тобто Stage 5 «Provider Integration» немає до чого фактично приєднувати;
+- [`core/host.py`](<D:/Users/EV-06-03/Desktop/soundage/modules/sounddl/core/host.py>) навіть у docstring визнає, що production-адаптери з’являться після появи коду Soundage.
+
+Це не «фіктивний адаптер» у коді — навпаки, адаптерів свідомо немає. Але стан проєкту не відповідаєStage 3 у частині реальної host-інтеграції.
+
+### 3.4 Core / Provider Registry — PASS WITH MEDIUM WARNING
+
+[`providers/contracts.py`](<D:/Users/EV-06-03/Desktop/soundage/modules/sounddl/providers/contracts.py>), [`providers/models.py`](<D:/Users/EV-06-03/Desktop/soundage/modules/sounddl/providers/models.py>), [`providers/registry.py`](<D:/Users/EV-06-03/Desktop/soundage/modules/sounddl/providers/registry.py>):
+
+- `ProviderDescriptor` і `RegisteredProvider` frozen; пошук за capability працює;
+- дубль ID заборонений;
+- `register` перевіряє, що множина фактично реалізованих протоколів дорівнює оголошеній;
+- registry використовує `RLock`; повертає незмінні tuple;
+- `fingerprint` детермінований;
+- DTO строгі, frozen, з обмеженнями довжин/діапазонів.
+
+**Дефект AUD-10:** `runtime_checkable Protocol` перевіряє лише наявність атрибута, а не те, що метод `async` або має правильну сигнатуру. Об’єкт із синхронним `def search(...)` успішно проходить `isinstance(provider, SearchProvider)` і реєструється в registry. Пробу підтверджено окремим read-only скриптом.
+
+### 3.5 Dependencies — PASS з обережністю
+
+- `pyproject.toml` оголошує runtime-залежності `pydantic>=2.12,<3` і `httpx>=0.28,<2`; обидві використовуються.
+- Dev-залежності: pytest, pytest-asyncio, mypy; встановлені версії задовольняють обмеженням.
+- Зайвих встановлених runtime-пакетів у межах проєкту не помічено; `pip check` чистий.
+- Немає `[build-system]` і явної конфігурації package discovery. Пакет не встановлений у `.venv`; запуск тестів залежить від `pythonpath`. Я не запускав `pip install` через заборону змін; тому це **спостереження/ризик пакування**, а не підтверджений збій збірки.
+
+---
+
+## 4. Результати Stage 4 Audit
+
+### 4.1 Authentication
+
+#### Що працює коректно
+
+- Client Credentials: `POST /api/token`, `grant_type=client_credentials`, Basic `base64(client_id:client_secret)`, `SecretStr` для секрету.
+- Access token кешується з 60-секундним запасом до `expires_in`.
+- Звичайний конкурентний `get_app_token()` single-flight: 10 паралельних викликів дають один token-запит.
+- PKCE: `secrets.token_urlsafe(64)` (86 допустимих символів), S256 challenge, `state` 32 байти, TTL 10 хв, одноразове використання, перевірка невідомого/простроченого/повторного state.
+- Authorization URL містить лише `client_id`, `response_type=code`, `redirect_uri`, `state`, `code_challenge`, `code_challenge_method=S256`, `scope`; verifier у URL не потрапляє.
+- Обмін коду й refresh не передають `client_secret` і `Authorization`; використовують `client_id`, `code_verifier`/`refresh_token`.
+- Новий refresh token із відповіді замінює старий; якщо нового немає — використовується старий. Це перевірено тестом.
+- Відсутній refresh token під час **початкового** code exchange дає `SpotifyInvalidResponseError`, токени не зберігаються (перевірено додатковою пробою).
+- `invalid_grant` → `SpotifyReauthenticationRequiredError` і спроба очистити токени; `invalid_client` → `SpotifyInvalidClientError` із збереженням токенів.
+- Після перезапуску новий `SpotifyTokenManager` читає збережені токени з того самого `SecretStore` і повертає access token (перевірено додатковою пробою).
+- `disconnect` очищає in-memory cache і pending-стани, але має дефект AUD-02.
+
+#### Дефекти
+
+- **AUD-02:** помилка `SecretStore.delete()` ковтається; `disconnect()` завершується успішно, а токени лишаються у сховищі й далі використовуються.
+- **AUD-04:** `force_refresh=True` після 401 не коалесується між конкурентними запитами.
+- **AUD-05:** після другого 401 стан токенів не інвалідується; наступні виклики знову повторюють refresh + API-запити.
+- **AUD-03:** `_request_token` автоматично повторює POST-запити token endpoint після network/5xx, хоча authorization code одноразовий, а refresh token може ротуватися.
+- **AUD-06:** jitter вимкнений, якщо RNG не передано явно; production factory його не передає.
+
+Додаткові ризики:
+
+- pending PKCE-стани, `_user_locks` і in-memory tokens живуть лише в межах process; після рестарту потрібна нова авторизація, а multi-worker callback може не знайти state.
+- Кількість pending-станів не обмежена; при багатьох `begin_authorization` протягом 10 хв пам’ять зростає.
+- Після `complete_authorization()` state видаляється **до** обміну кодом. При мережевій помилці користувач мусить починати авторизацію заново — це безпечно, але впливає на відновлюваність разом з AUD-03.
+
+### 4.2 Spotify API Client
+
+Перевірено [`client.py`](<D:/Users/EV-06-03/Desktop/soundage/modules/sounddl/spotify/client.py>):
+
+**Працює:**
+
+- `httpx.AsyncClient` із `connect_timeout_seconds`/`read_timeout_seconds` із provider settings;
+- 400/403/404 → `SpotifyBadRequestError`/`SpotifyAccessDeniedError`/`SpotifyNotFoundError`;
+- 401 → один forced refresh і один повтор; другий 401 у межах запиту → `SpotifyAuthenticationError`;
+- 429 без `reason` → `Retry-After` використовується, retry обмежені;
+- 429 із `reason == "QUOTA_EXCEEDED"` → без retry, встановлюється in-memory cooldown за `Retry-After` (або 60 с), наступні виклики цього клієнта блокуються до його завершення;
+- 5xx/network/timeout → експоненційний backoff із верхньою межею, кількість спроб обмежена `max_rate_limit_retries`;
+- довільні URL пагінації не викликаються; path формується з validated ID і base URL;
+- cache TTL/LRU; ключ містить SHA-256 від credential scope, URL, method і параметрів;
+- окремі app/user cache-ключі; токенів у ключах немає;
+- `max_concurrent_requests` обмежує паралельні HTTP-запити; тест підтверджує пік ≤ налаштованого ліміту;
+- `_get_json` не циклічний: `retries` інкрементується, `auth_retried` дозволяє максимум один refresh у межах виклику.
+
+**Дефекти:**
+
+- AUD-03, AUD-04, AUD-05, AUD-06 описані вище.
+- AUD-11: HTTP 200 JSON із неправильною схемою кешується до того, як `_validate_response` його перевірить.
+- AUD-07: обмеження паралелізму не є token bucket/adaptive pacing на credential scope; cooldown існує лише в пам’яті одного `SpotifyClient`.
+
+Позитив: `SpotifyAuthenticationError` після другого 401 не створює нескінченного циклу **в межах одного виклику**; але між викликами проблема AUD-05 залишається.
+
+### 4.3 URL Parser
+
+[`url_parser.py`](<D:/Users/EV-06-03/Desktop/soundage/modules/sounddl/spotify/url_parser.py>) — сильна частина реалізації:
+
+- приймає офіційний `https://open.spotify.com/{track|album|artist|playlist}/{id}`, `/intl-xx/`, query `?si=...` відкидається;
+- приймає `spotify:{type}:{id}`;
+- raw ID — лише з явним `expected_type`;
+- вимагає 22-символьний base62 ID;
+- відхиляє сторонні хости, `http`, userinfo, нестандартний порт, embed-шляхи, extra path, unknown kind, некоректні ID;
+- не виконує HTTP-запитів для розкриття short links;
+- клієнт ніколи не передає user-controlled URL у `httpx`; `_api_url` дозволяє лише відносний шлях із validated ID.
+
+SSRF через playlist items `next` або user-supplied URL не виявлено.
+
+### 4.4 Models and Normalizer
+
+[`models.py`](<D:/Users/EV-06-03/Desktop/soundage/modules/sounddl/spotify/models.py>), [`normalizer.py`](<D:/Users/EV-06-03/Desktop/soundage/modules/sounddl/spotify/normalizer.py>):
+
+**Працює:**
+
+- `SpotifyTrack` є підкласом `TrackMetadata`; `spotify_id` повертає `source_track_id`;
+- Track: назва, виконавці, album reference, тривалість, номери, дата, ISRC, artwork, external URL, explicit;
+- Album: id, назва, виконавці, дата, total_tracks, artwork, tracks;
+- Artist: id, ім’я, зображення, необов’язкові genres, external URL;
+- Playlist: id, назва, description, owner, total_tracks, artwork, tracks, snapshot_id, external_url, skipped_items;
+- SearchResults для всіх чотирьох типів;
+- ISRC очищається від дефісів/пробілів і переводиться у верхній регістр;
+- optional fields/null не ламають нормалізацію;
+- локальні треки, null-елементи, епізоди/нетреки й malformed entries пропускаються;
+- позиції пропусків обчислюються через `enumerate` і **зберігаються правильно** навіть після кількох сторінок;
+- помилки Pydantic перетворюються на `SpotifyInvalidResponseError` без сирих значень у `<details>`;
+- `SpotifyProviderMetadata` розширює foundation `ProviderMetadata` додатковими полями album/artist/playlist і проходить тести.
+
+**Обмеження API, не помилки коду:**
+
+- simplified tracks із `/albums/{id}/tracks` не містять ISRC; код не робить N+1 `/tracks/{id}`, тому `isrc` таких треків — `None`;
+- `genres` у поточній OpenAPI-схемі `ArtistObject` не гарантовані; поле толерантно порожнє;
+- поточний `PlaylistTrackObject` має `item`; код читає `item`, deprecated `track` — лише fallback. Це сумісне, але deprecated-шлях присутній.
+
+### 4.5 Resolvers
+
+[`albums.py`](<D:/Users/EV-06-03/Desktop/soundage/modules/sounddl/spotify/resolvers/albums.py>), [`playlists.py`](<D:/Users/EV-06-03/Desktop/soundage/modules/sounddl/spotify/resolvers/playlists.py>), [`artists.py`](<D:/Users/EV-06-03/Desktop/soundage/modules/sounddl/spotify/resolvers/artists.py>), [`tracks.py`](<D:/Users/EV-06-03/Desktop/soundage/modules/sounddl/spotify/resolvers/tracks.py>):
+
+- Album: `GET /albums/{id}` + усі сторінки `/albums/{id}/tracks`, `limit=50`, offset інкрементується на кількість отриманих items.
+- Playlist: `GET /playlists/{id}` + усі сторінки `/playlists/{id}/items`, `limit=100`.
+- `next` використовується лише як індикатор наявності сторінки; його URL ніколи не викликається.
+- При нормальних відповідях дублів немає, пропуски playlist-позицій коректні; пагінація тестами підтверджена.
+- При некоректній пагінації з `next != null`, непорожніми items і `total == 0` цикл може бути нескінченним — AUD-12.
+- Відсутній документований `/artists/{id}/albums` — AUD-08.
+- Часткові API-помилки (403/404 на колекції) не перетворюються на warnings/partial result; виняток підіймається нагору, що розходиться з [`SOUNDDL_ARCHITECTURE.md:531`](<D:/Users/EV-06-03/Desktop/soundage/docs/sounddl/SOUNDDL_ARCHITECTURE.md#L531>).
+
+### 4.6 Provider Integration
+
+- `SpotifyMetadataProvider.descriptor`: `id="spotify"`, `display_name="Spotify"`, `capabilities={Capability.METADATA}`, `requires_credentials=True`.
+- `isinstance(provider, MetadataProvider)` — true; `SearchProvider` — false; `DownloadProvider` — false; методів `search`, `prepare`, `open` немає. **Spotify не реалізований як DownloadProvider.**
+- `fetch` повертає `SpotifyProviderMetadata` для track/album/artist/playlist; для album/playlist також `tracks`.
+- `register()` реєструє адаптер у foundation `ProviderRegistry`; capability-множина перевірена.
+- `bootstrap.register()` автоматично створює провайдера, якщо Spotify enabled і credentials повні; додає `provider.aclose` у shutdown hooks; тест проходить із підставним host.
+- `create_spotify_metadata_provider()` коректно відхиляє disabled/missing credentials.
+- Але реального host-виклику немає (AUD-01); `search_catalog` не є SearchProvider capability (і не повинен бути, доки Spotify не оголошений search-провайдером).
+
+---
+
+## 5. Spotify API Compatibility
+
+Перевірено проти офіційних Personal Web API docs і OpenAPI (актуально станом на 2026-12-23).
+
+| Що перевірялося | Реалізація | Офіційна вимога / результат |
+|---|---|---|
+| Search endpoint | `/search`, `q` 1–250, `type`, `limit` 1–10, `offset+limit ≤ 1000` | Відповідає [Search](https://developer.spotify.com/personal/documentation/web-api/reference/search); зауваження: клієнт за замовчуванням передає `limit=10`, хоча API default=5 — це не порушення |
+| Playlist metadata та items | `/playlists/{id}`, `/playlists/{id}/items`, limit 1–100, читає `item`, fallback `track` | Відповідає [Get Playlist Items](https://developer.spotify.com/personal/documentation/web-api/reference/get-playlists-items); `/tracks` не використовується |
+| Album tracks | `/albums/{id}/tracks`, limit 50, offset/next | Максимум 50 за OpenAPI; відповідає [Get Album Tracks](https://developer.spotify.com/personal/documentation/web-api/reference/get-an-albums-tracks); simplified tracks не мають ISRC — код не вигадує його |
+| Artist | `/artists/{id}`, genres optional | Поточна OpenAPI-схема не гарантує genres; код толерантний. Але `/artists/{id}/albums` не викликається й не реалізований, хоча документований і офіційно існує: [Get Artist’s Albums](https://developer.spotify.com/personal/documentation/web-api/reference/get-an-artists-albums) |
+| OAuth Client Credentials | Basic auth, `grant_type=client_credentials` | Відповідає [Client Credentials Flow](https://developer.spotify.com/personal/documentation/web-api/concepts/client-credentials-flow) |
+| OAuth Authorization Code + PKCE | S256, state, verifier у token exchange, без client_secret | Відповідає [PKCE flow](https://developer.spotify.com/personal/documentation/web-api/concepts/authorization-code-pkce-flow) |
+| Refresh token | `grant_type=refresh_token`, `client_id`, заміна при наявності нового | Відповідає [Refresh tokens](https://developer.spotify.com/personal/documentation/web-api/concepts/refresh-tokens); але автоповтор refresh POST має ризик AUD-03 |
+| 401 | один refresh + повтор; другий 401 → помилка | Відповідає [API Calls](https://developer.spotify.com/personal/documentation/web-api/concepts/api-calls), але обробка між викликами неповна — AUD-05 |
+| 429 / QUOTA_EXCEEDED | `reason` перевіряється; quota без retry; `Retry-After` | Відповідає [Quotas & Rate Limits](https://developer.spotify.com/personal/documentation/web-api/concepts/rate-limits-personal) |
+| Access tiers | Код не намагається обійти tier; секрети з env | Personal: нова апка має owner Premium, до 5 інших users, noncommercial; публічний продукт потребує Business — [Access tiers](https://developer.spotify.com/personal/documentation/web-api/concepts/access-tiers). Це операційне обмеження, не дефект коду |
+| Disconnect / revocation | Локальне видалення токенів | Офіційно: видалення локальних копій не відкликає доступ; користувач відкликає в акаунті — [Access Token](https://developer.spotify.com/personal/documentation/web-api/concepts/access-token). Реалізація відповідає, але локальне видалення має дефект AUD-02 |
+| Застарілі endpoint-и/поля | Не використовуються batch `/tracks`, `/albums`, `/artists`, `popularity`, `followers`, `label`, `available_markets`; `external_ids.isrc` підтримується толерантно | Відповідає актуальним змінам; `best_match` search не реалізовано, але це необов’язкова можливість |
+| Playlist owner-owned access | Код не вводить власного owner-only обмеження | Відповідає грудневому 2026 уточненню Spotify: доступні user-owned playlists читаються за visibility/authorization; помилки 403/404 прокидаються як типізовані |
+
+**Підсумок API-сумісності:** поточні endpoint-и, поля та ліміти загалом відповідають Spotify. Головна функціональна прогалина — відсутній artist albums endpoint, документований у [`SOUNDDL_ARCHITECTURE.md:138`](<D:/Users/EV-06-03/Desktop/soundage/docs/sounddl/SOUNDDL_ARCHITECTURE.md#L138>) і [`SOUNDDL_IMPLEMENTATION_PLAN.md:134`](<D:/Users/EV-06-03/Desktop/soundage/docs/sounddl/SOUNDDL_IMPLEMENTATION_PLAN.md#L134>). Також `ArtistResolver` у документації обіцяє список альбомів, але фактично робить лише `get_artist`.
+
+---
+
+## 6. Security Audit
+
+### Позитивні висновки
+
+- PKCE S256 і state реалізовані коректно; state одноразовий, TTL перевіряється; verifier не логується і не повертається клієнту.
+- Немає шляху, де access/refresh token або client secret потрапляють у повідомлення помилок або власні логи; токени обгорнуті `SecretStr`.
+- У `_TokenState` і `_PendingAuthorization` немає необережного `repr` із секретами.
+- URL parser і фіксовані API URL ефективно запобігають SSRF через Spotify-посилання або `next`-URL.
+- HTTP redirects за замовчуванням не активуються (`httpx` default follow_redirects=False); base URL задається довіреною конфігурацією.
+- Помилки токен-ендпоінта не містять тіла чужої відповіді чи секретів.
+- Spotify не має DownloadProvider.
+
+### Підтверджені проблеми безпеки
+
+- **AUD-02 (HIGH):** `disconnect()` при помилці `SecretStore.delete()` повертається без помилки; збережений токен можна знову завантажити й використати. Це також ламає очищення при `invalid_grant` (наступний виклик може знову прочитати старі токени).
+- **AUD-09 (MEDIUM):** `RedactingFilter` не маскує `code` і `state` в OAuth callback URL/params, попри вимогу в [`SOUNDDL_ARCHITECTURE.md:1324-1326`](<D:/Users/EV-06-03/Desktop/soundage/docs/sounddl/SOUNDDL_ARCHITECTURE.md#L1324-L1326>). Підтверджено: `callback?code=AUTHCODE123&state=STATE456&access_token=ACCESS789` перетворюється на рядок, де `code` і `state` лишаються відкритими, а `access_token` замаскований. Активного місця логування callback-параметрів у коді не знайдено, тому це дефект defense-in-depth, але він стає реальним, щойно з’явиться HTTP-роутер.
+- **AUD-04/AUD-05 (MEDIUM):** надмірні forced refresh і відсутність інвалідації після другого 401 створюють risk of token endpoint load abuse при проблемах з access token.
+- **AUD-03 (MEDIUM):** повторні token POST після неоднозначного network failure можуть спричинити invalid_grant і примусову повторну авторизацію.
+- **AUD-06 (MEDIUM):** відсутній jitter за замовчуванням збільшує ймовірність синхронних retry-штурмів.
+
+### Залишкові ризики, не підтверджені як активні вразливості
+
+- Host-owned SecretStore ще не реалізований; протокол не гарантує шифрування — це відповідальність майбутнього хоста. Без нього user OAuth неможливий (`SpotifyConfigurationError`).
+- Pending PKCE-стани живуть у пам’яті процесу; multi-worker/рестарт ламають callback.
+- In-memory cache/rate limiter/quota cooldown не є спільними між клієнтами або процесами.
+- `httpx`/host access logs поза SoundDL-логерами не проходять SoundDL redaction; це треба врахувати при host-інтеграції.
+
+---
+
+## 7. Test Results
+
+### Запущені перевірки
+
+| Перевірка | Результат |
+|---|---|
+| `python --version` | Python 3.14.7 |
+| `python -B -m pytest -q -p no:cacheprovider` | **193 passed** in 1.05s |
+| `python -B -W error -m pytest -q -p no:cacheprovider` | **193 passed** in 0.96s |
+| `mypy` з `pyproject.toml` (strict, Python 3.14) | **Success: no issues found in 54 source files** |
+| `python -B -m pip check` | **No broken requirements found** |
+| `compileall` (temp pycache поза репозиторієм) | exit code **0** |
+| Імпорт усіх модулів `modules.sounddl` через `pkgutil` | **33 modules imported** |
+| `git status` після тестів | чистий; слідів змін немає |
+
+Тести за файлами: 99 безпосередньо Spotify/Stage 4 (url parser 31, auth 22, client 17, normalizer 10, provider 9, cache 5, resolvers 5) і 94 foundation/config/contract тести.
+
+### Що тести справді покривають
+
+- недійсний, прострочений і повторно використаний OAuth state;
+- Client Credentials, expiry/refresh, single-flight **звичайного** app token fetch;
+- PKCE authorization URL, S256 challenge, обмін коду без client secret;
+- `invalid_grant`, `invalid_client`, refresh без нового refresh token (старий зберігається);
+- 401 → refresh → повтор, другий 401 у межах одного виклику;
+- 429 із `Retry-After`, вичерпання retry, QUOTA_EXCEEDED без retry та cooldown;
+- 5xx/network retry, вичерпання спроб, некоректна JSON-відповідь;
+- TTL/LRU cache, ізоляція cache-ключа за scope (unit), конкурентне обмеження API-запитів;
+- URL parser: офіційні URL/URI/raw ID і негативні/cross-host випадки;
+- нормалізація Track/Album/Artist/Playlist/Search; null, local, non-track, malformed елементи; збереження позицій;
+- пагінація album/playlist за коректних відповідей, `next=null`;
+- Spotify MetadataProvider: capability metadata-only, fetch чотирьох типів, registry, bootstrap-реєстрація.
+
+### Підтверджені прогалини в тестовому наборі
+
+Ці сценарії не мають постійних тестів:
+
+- відсутній `refresh_token` у **початковому** обміні authorization code (додаткова read-only проба: коректно `SpotifyInvalidResponseError`, токени не збережені);
+- помилки `SecretStore.get/set/delete` (проба з `delete` виявила AUD-02);
+- перезавантаження токенів новим `TokenManager` після «рестарту» (проба: працює);
+- одночасний forced refresh після 401 і повторні 401 між послідовними викликами (проби виявили AUD-04/AUD-05);
+- некоректна/нескінченна пагінація (AUD-12);
+- 403/404 саме на playlist resolver (клієнтський мапінг покритий окремо для track);
+- помилка в shutdown hook та реальний host lifecycle;
+- live/opt-in контрактні Spotify-тести (передбачені планом як окремі, у репозиторії відсутні).
+
+### Додаткові докази з read-only проб (без зміни файлів)
+
+- **5 конкурентних 401:** `tracks_ok=5`, `token_fetches=6` (1 початковий + 5 forced), `api_calls=10`.
+- **`SecretStore.delete` кидає `RuntimeError`:** до disconnect — 1 запис, після disconnect — 1 запис; `get_access_token` повертає `still-valid`.
+- **Некоректна HTTP 200 відповідь:** дві спроби `get_track` → `api_calls=1`, cache містить 1 запис, обидві спроби дають `SpotifyInvalidResponseError`.
+- **Registry:** клас із синхронним `def search` проходить `isinstance(..., SearchProvider)` і успішно реєструється.
+- **Redaction:** `access_token` маскується, `code` і `state` — ні.
+- **Backoff без RNG:** `[0.5, 1.0, 2.0, 4.0]` — без jitter.
+
+---
+
+## 8. Architecture and Documentation Consistency
+
+### Відповідає документації
+
+- Структура Spotify-пакета й більшість компонентів із Phase 3 реалізовані: url parser, errors, models, auth, client, normalizer, resolvers, provider, cache, rate_limit.
+- Spotify коректно залишається Metadata Provider; `DownloadProvider` відсутній — відповідає [`SOUNDDL_ARCHITECTURE.md:423-425`](<D:/Users/EV-06-03/Desktop/soundage/docs/sounddl/SOUNDDL_ARCHITECTURE.md#L423-L425>).
+- Базові `ProviderReference`, `ProviderContext`, `ProviderMetadata`, `TrackMetadata` використані; Spotify-моделі їх розширюють.
+- Поточні Spotify endpoint-и, `/items`, `item`, ліміти search/playlist/album tracks узгоджені з офіційними.
+- Конфігурація зберігає секрети через `${VAR}`; приклади не містять справжніх значень.
+- Stage 1 report історично коректно описує початковий стан, але не оновлений під Stage 3–4 — це snapshot, а не поточна інвентаризація.
+
+### Реалізовано інакше або не реалізовано
+
+| Документ | Розбіжність |
+|---|---|
+| [`SOUNDDL_ARCHITECTURE.md:471,500-502`](<D:/Users/EV-06-03/Desktop/soundage/docs/sounddl/SOUNDDL_ARCHITECTURE.md#L471>) | Документ описує Authorization Code із Client Secret як основний серверний flow і PKCE як альтернативу; фактично реалізовано лише PKCE. |
+| [`SOUNDDL_ARCHITECTURE.md:473`](<D:/Users/EV-06-03/Desktop/soundage/docs/sounddl/SOUNDDL_ARCHITECTURE.md#L473>) | Обіцяно TokenBucket/адаптивне гальмування **на credential scope**; фактично лише `asyncio.Semaphore` на один `SpotifyClient`. |
+| [`SOUNDDL_ARCHITECTURE.md:474`](<D:/Users/EV-06-03/Desktop/soundage/docs/sounddl/SOUNDDL_ARCHITECTURE.md#L474>) | Обіцяно кеш із **single-flight** і коротким негативним кешем; фактично TTL/LRU без single-flight і без негативного кешу; при цьому кешуються навіть некоректні 200-відповіді (AUD-11). |
+| [`SOUNDDL_ARCHITECTURE.md:480`](<D:/Users/EV-06-03/Desktop/soundage/docs/sounddl/SOUNDDL_ARCHITECTURE.md#L480>) / [`:138`](<D:/Users/EV-06-03/Desktop/soundage/docs/sounddl/SOUNDDL_ARCHITECTURE.md#L138>) | ArtistResolver має повертати список альбомів (пагіновано); фактично лише `get_artist`. |
+| [`SOUNDDL_ARCHITECTURE.md:531`](<D:/Users/EV-06-03/Desktop/soundage/docs/sounddl/SOUNDDL_ARCHITECTURE.md#L531>) / [`SOUNDDL_IMPLEMENTATION_PLAN.md:136-141`](<D:/Users/EV-06-03/Desktop/soundage/docs/sounddl/SOUNDDL_IMPLEMENTATION_PLAN.md#L136-L141>) | Обіцяні часткові результати/warnings для колекцій; 403/404 на playlist/album елементах валить увесь resolve, partial result немає. |
+| [`SOUNDDL_ARCHITECTURE.md:1315-1318`](<D:/Users/EV-06-03/Desktop/soundage/docs/sounddl/SOUNDDL_ARCHITECTURE.md#L1315-L1318>) / [`SOUNDDL_FILE_STRUCTURE.md:242`](<D:/Users/EV-06-03/Desktop/soundage/docs/sounddl/SOUNDDL_FILE_STRUCTURE.md#L242>) | Описані `EnvSecretStore`, `FernetVault`, `EphemeralMemoryVault`; у коді лише протокол `SecretStore`. Це може бути свідомим обмеженням Stage 4, але документ цього не фіксує. |
+| [`SOUNDDL_ARCHITECTURE.md:520-522`](<D:/Users/EV-06-03/Desktop/soundage/docs/sounddl/SOUNDDL_ARCHITECTURE.md#L520-L522>) | Документ каже: network retry лише для ідемпотентних GET; `_request_token` ретраїть POST токен-ендпоінта, включно з authorization_code і refresh_token. |
+| [`SOUNDDL_ARCHITECTURE.md:1324-1326`](<D:/Users/EV-06-03/Desktop/soundage/docs/sounddl/SOUNDDL_ARCHITECTURE.md#L1324-L1326>) | Redaction має покривати `code`, `state`; фактично не покриває (AUD-09). |
+| [`SOUNDDL_ARCHITECTURE.md:1591`](<D:/Users/EV-06-03/Desktop/soundage/docs/sounddl/SOUNDDL_ARCHITECTURE.md#L1591>) | Warning про різні `main.auto_import`/`library.auto_import` не реалізований. |
+| [`bootstrap.py:1-6`](<D:/Users/EV-06-03/Desktop/soundage/modules/sounddl/bootstrap.py#L1-L6>) | Docstring досі каже, що `register` підключає лише lifecycle/logger/clock; фактично також SecretStore і Spotify provider. |
+| [`config/sounddl.providers.ini:17`](<D:/Users/EV-06-03/Desktop/soundage/config/sounddl.providers.ini#L17>) | Новий параметр `max_concurrent_requests` відсутній в архітектурній таблиці provider-конфігу/прикладі. |
+| [`SOUNDDL_DATABASE.md`](<D:/Users/EV-06-03/Desktop/soundage/docs/sounddl/SOUNDDL_DATABASE.md>) / [`SOUNDDL_API.md`](<D:/Users/EV-06-03/Desktop/soundage/docs/sounddl/SOUNDDL_API.md>) | Уся персистентність (`sounddl_*`, ProviderAccount, job queue) та REST/WS частина не реалізовані; це наступні етапи, але через відсутність host це блокує реальну інтеграцію. |
+| [`SOUNDDL_IMPLEMENTATION_PLAN.md:123-143`](<D:/Users/EV-06-03/Desktop/soundage/docs/sounddl/SOUNDDL_IMPLEMENTATION_PLAN.md#L123-L143>) | Phase 3 виконано частково: виконано більшість файлів, але бракує artist albums, узгодження rate limiter/cache/SecretStore, live smoke-тестів; Phase 2 (persistence) не виконано, хоча план ставить її перед Phase 3. |
+| D-1 у [`SOUNDDL_ARCHITECTURE.md:1686`](<D:/Users/EV-06-03/Desktop/soundage/docs/sounddl/SOUNDDL_ARCHITECTURE.md#L1686>) | «Без реального хоста інтеграція лишається контрактною» — рішення залишається невирішеним, але розробку Stage 3–4 продовжено. |
+
+### Що ще не реалізовано (очікувано для майбутніх етапів)
+
+- `persistence/*`, міграції, outbox, ProviderManager і health/cooldown у БД;
+- `search/*`, `matching/*`, `downloads/*`, `library/*`, Direct URL provider;
+- REST API та WebSocket;
+- YouTube/SoundCloud адаптери;
+- реальний OAuth callback route;
+- production SecretStore/FernetVault.
+
+---
+
+## 9. Список знайдених проблем із пріоритетами
+
+| ID | Рівень | Суть | Блокує Stage 5? |
+|---|---|---|---|
+| AUD-01 | HIGH | Немає реального Soundage host; інтеграція лише контрактна | **Так** |
+| AUD-02 | HIGH | `SecretStore.delete()` помилка ковтається; `disconnect()` не видаляє токени | **Так** |
+| AUD-03 | MEDIUM | Автоматичний retry неідемпотентних token POST | Ні |
+| AUD-04 | MEDIUM | Concurrent 401 → окремий forced refresh на кожен запит | Ні |
+| AUD-05 | MEDIUM | Повторний 401 не інвалідує токени між викликами | Ні |
+| AUD-06 | MEDIUM | Jitter вимкнений у production за замовчуванням | Ні |
+| AUD-07 | MEDIUM | Rate limiter не відповідає задокументованому TokenBucket/adaptive scope | Ні |
+| AUD-08 | MEDIUM | Відсутній artist albums resolver/endpoint | Ні |
+| AUD-09 | MEDIUM | Redaction не покриває OAuth `code`/`state` | Ні |
+| AUD-10 | MEDIUM | Registry приймає sync/mismatched provider methods | Ні (але важливо до Stage 5) |
+| AUD-11 | LOW | Некоректна HTTP 200 відповідь кешується | Ні |
+| AUD-12 | LOW | Немає жорсткого ліміту сторінок при некоректному `next` | Ні |
+| AUD-13 | LOW | Документація описує низку невиконаних можливостей | Ні |
+| AUD-14 | LOW | Тестові прогалини для критичних негативних сценаріїв | Ні |
+| AUD-15 | INFO | Пакування/`pyproject.toml` не налаштоване для встановлення | Ні |
+
+### AUD-01 — HIGH — Реальний Soundage host відсутній, інтеграція лише контрактна — **BLOCKER**
+
+- **Місце:** [`main.py`](<D:/Users/EV-06-03/Desktop/soundage/main.py>) (0 байт), [`bootstrap.py:1-6`](<D:/Users/EV-06-03/Desktop/soundage/modules/sounddl/bootstrap.py#L1-L6>), [`core/host.py:45-58`](<D:/Users/EV-06-03/Desktop/soundage/modules/sounddl/core/host.py#L45-L58>); [`SOUNDDL_ARCHITECTURE.md:1686`](<D:/Users/EV-06-03/Desktop/soundage/docs/sounddl/SOUNDDL_ARCHITECTURE.md#L1686>); [`STAGE1_COMPATIBILITY_REPORT.md:5,10-18`](<D:/Users/EV-06-03/Desktop/soundage/docs/sounddl/STAGE1_COMPATIBILITY_REPORT.md#L5-L18>).
+- **Що не так:** у репозиторії немає production host-коду, роутера, OAuth callback, БД, Library; `HostServices` містить лише чотири порти; `bootstrap.register` ніде не викликається з реального застосунку.
+- **Умова:** будь-яка спроба фактично інтегрувати SoundDL у Soundage або використати user OAuth у production.
+- **Наслідки:** неможливо підтвердити реальний життєвий цикл, логування, збереження токенів/акаунтів, callback та роботу Provider Integration. Це робить Stage 5 фактично заблокованим або вимагає перевизначити його як standalone-бібліотеку.
+- **Виправлення:** надати реальний host-репозиторій/контракти, вирішити D-1, підключити `bootstrap.register` у host lifespan, реалізувати host-адаптери (логер, SecretStore, auth/callback, БД/Library), додати інтеграційний smoke test.
+- **Блокує Stage 5:** **так**.
+- **Spotify docs:** [Authorization Code with PKCE flow](https://developer.spotify.com/personal/documentation/web-api/concepts/authorization-code-pkce-flow) передбачає redirect URI callback; реального callback-маршруту немає.
+
+### AUD-02 — HIGH — Помилка видалення SecretStore залишає токени після disconnect — **BLOCKER**
+
+- **Місце:** [`auth.py:391-398`](<D:/Users/EV-06-03/Desktop/soundage/modules/sounddl/spotify/auth.py#L391-L398>) (`_clear_user_state`), також [`auth.py:326-328`](<D:/Users/EV-06-03/Desktop/soundage/modules/sounddl/spotify/auth.py#L326-L328>), [`auth.py:652-654`](<D:/Users/EV-06-03/Desktop/soundage/modules/sounddl/spotify/auth.py#L652-L654>).
+- **Що не так:** `_clear_user_state` спершу видаляє запис із пам’яті, а потім викликає `SecretStore.delete()` у `try/except Exception` і лише логує warning. Помилка не повертається ні `clear_user_tokens`, ні `disconnect`.
+- **Умова:** `SecretStore.delete()` кидає виняток: Vault недоступний, permission/policy error, тимчасова проблема БД.
+- **Наслідки:** `disconnect()` завершується успішно, але наступний `get_access_token()` читає старий токен із SecretStore та повертає його як дійсний. Користувач вважає, що відключений, а токен живий. При `invalid_grant` очищення також може не відбутися, і наступні виклики читатимуть старий запис.
+- **Виправлення:** не ковтати помилку delete; повертати/підіймати `SpotifyAuthError`, щоб виклик disconnect не вважався успішним, або ставити операцію в чергу повторовуваного очищення. Для `invalid_grant` — окремо позначати локальний стан як revoked навіть при помилці store. Додати тест із failing SecretStore.
+- **Блокує Stage 5:** **так** (security/lifecycle credential defect).
+- **Spotify docs:** [Access Token — Disconnecting Spotify](https://developer.spotify.com/personal/documentation/web-api/concepts/access-token): додаток має видалити збережені access і refresh tokens; видалення локальних копій не відкликає їх на Spotify.
+
+### AUD-03 — MEDIUM — Автоматичний retry неідемпотентних POST-запитів до `/api/token`
+
+- **Місце:** [`auth.py:428-453`](<D:/Users/EV-06-03/Desktop/soundage/modules/sounddl/spotify/auth.py#L428-L453>) (network retry), [`:481-491`](<D:/Users/EV-06-03/Desktop/soundage/modules/sounddl/spotify/auth.py#L481-L491>) (5xx retry); виклики для authorization code — [`:279-287`](<D:/Users/EV-06-03/Desktop/soundage/modules/sounddl/spotify/auth.py#L279-L287>), refresh — [`:360-369`](<D:/Users/EV-06-03/Desktop/soundage/modules/sounddl/spotify/auth.py#L360-L369>).
+- **Що не так:** `_request_token` ретраїть `POST /api/token` при `httpx.RequestError` і 5xx. Це охоплює `authorization_code` (одноразовий code) і `refresh_token` (може ротуватися). Документація проєкту прямо каже ретраїти лише ідемпотентні GET: [`SOUNDDL_ARCHITECTURE.md:520-522`](<D:/Users/EV-06-03/Desktop/soundage/docs/sounddl/SOUNDDL_ARCHITECTURE.md#L520-L522>).
+- **Умова:** відповідь втрачено після того, як Spotify вже обробив POST (read timeout/обрив після відправки); наступна спроба використовує вже спожитий code або старий refresh token.
+- **Наслідки:** `invalid_grant` → повторна авторизація; для refresh — `_refresh_user_state` очищає збережені токени, хоча перший refresh міг бути успішним. Це доступність/UX, не витік секретів.
+- **Виправлення:** не робити автоматичний retry після неоднозначного завершення POST; окремо обробляти connect-before-send, а для refresh — зберігати підозрілий стан і вимагати явного рішення, не очищаючи одразу токени. Узгодити з документованою політикою «retry лише GET».
+- **Блокує Stage 5:** ні, але має бути виправлено до production.
+- **Spotify docs:** [PKCE flow](https://developer.spotify.com/personal/documentation/web-api/concepts/authorization-code-pkce-flow), [Refresh tokens](https://developer.spotify.com/personal/documentation/web-api/concepts/refresh-tokens).
+
+### AUD-04 — MEDIUM — Concurrent 401 не забезпечує single-flight forced refresh
+
+- **Місце:** [`client.py:348-357`](<D:/Users/EV-06-03/Desktop/soundage/modules/sounddl/spotify/client.py#L348-L357>), [`:381-384`](<D:/Users/EV-06-03/Desktop/soundage/modules/sounddl/spotify/client.py#L381-L384>); [`auth.py:234-250`](<D:/Users/EV-06-03/Desktop/soundage/modules/sounddl/spotify/auth.py#L234-L250>), [`:300-319`](<D:/Users/EV-06-03/Desktop/soundage/modules/sounddl/spotify/auth.py#L300-L319>).
+- **Що не так:** кожен запит, що одержав 401, виставляє свій `force_token_refresh=True`. Lock серіалізує виклики, але кожен наступний після lock усе одно виконує `_refresh_user_state`/новий token request, бо `force_refresh=True`.
+- **Умова:** кілька паралельних API-запитів використовують один access token, який одночасно став недійсним (типовий expiry/revocation burst).
+- **Наслідки:** підтверджено: 5 запитів → 1 початковий token fetch + 5 forced refresh = 6 token requests, 10 API calls. Зайве навантаження на token endpoint, витрата quota, зайва ротація refresh токенів.
+- **Виправлення:** зберігати «покоління»/версію access token; при 401 force refresh лише якщо поточний токен усе ще той самий, що отримав 401; coalescing на рівні token generation. Додати тест конкурентних 401.
+- **Блокує Stage 5:** ні (але важливо при зростанні паралелізму).
+- **Spotify docs:** [Refresh tokens](https://developer.spotify.com/personal/documentation/web-api/concepts/refresh-tokens), [API Calls](https://developer.spotify.com/personal/documentation/web-api/concepts/api-calls).
+
+### AUD-05 — MEDIUM — Після другого 401 токени не інвалідуються; цикл повторюється між викликами
+
+- **Місце:** [`client.py:381-389`](<D:/Users/EV-06-03/Desktop/soundage/modules/sounddl/spotify/client.py#L381-L389>).
+- **Що не так:** локальний `auth_retried` діє лише в межах одного `_get_json`. На другому 401 підіймається `SpotifyAuthenticationError`, але жоден токен не очищається, не встановлюється стан `reauth_required`/`auth_required`.
+- **Умова:** Spotify постійно відхиляє нові access tokens для акаунта (наприклад, відкликаний доступ/недостатній scope/tier), а викликач продовжує робити запити.
+- **Наслідки:** кожен новий виклик знову виконує forced refresh + два API-запити. Підтверджено: три послідовні `get_track` → token fetches `2, 3, 4` і API calls `2, 4, 6`. Це перманентний token-endpoint load і відсутність переходу до повторної авторизації.
+- **Виправлення:** після другого 401 для user token очистити/позначити недійсним токен і підіймати `SpotifyReauthenticationRequiredError`; для app token — перевести провайдера в auth-required/backoff і не повторювати refresh на кожному виклику. Додати тест на повторні виклики.
+- **Блокує Stage 5:** ні.
+- **Spotify docs:** [API Calls — status codes](https://developer.spotify.com/personal/documentation/web-api/concepts/api-calls), [Refresh tokens](https://developer.spotify.com/personal/documentation/web-api/concepts/refresh-tokens).
+
+### AUD-06 — MEDIUM — Jitter вимкнений у production за замовчуванням
+
+- **Місце:** [`auth.py:196-199`](<D:/Users/EV-06-03/Desktop/soundage/modules/sounddl/spotify/auth.py#L196-L199>), [`client.py:138-139`](<D:/Users/EV-06-03/Desktop/soundage/modules/sounddl/spotify/client.py#L138-L139>), [`rate_limit.py:58-74`](<D:/Users/EV-06-03/Desktop/soundage/modules/sounddl/spotify/rate_limit.py#L58-L74>), factory [`provider.py:214-233`](<D:/Users/EV-06-03/Desktop/soundage/modules/sounddl/spotify/provider.py#L214-L233>) не передає `rng`.
+- **Що не так:** `backoff_delay` додає jitter лише коли `rng is not None`; обидва production-об’єкти мають `self._rng = None` за замовчуванням. Тести створюють стек із seeded RNG, тому цього не бачать.
+- **Умова:** будь-який retry через 5xx/network без `Retry-After`.
+- **Наслідки:** детерміновані затримки `0.5, 1.0, 2.0, 4.0` с; одночасні клієнти синхронно повторюють запити (thundering herd), всупереч заявленому exponential backoff із jitter.
+- **Виправлення:** використовувати RNG за замовчуванням або `random.uniform` всередині `backoff_delay` при `rng=None`; додати тест на створеному фабрикою клієнті без ін’єкції RNG.
+- **Блокує Stage 5:** ні.
+- **Spotify docs:** [Quotas & Rate Limits](https://developer.spotify.com/personal/documentation/web-api/concepts/rate-limits-personal) (retry/backoff guidance).
+
+### AUD-07 — MEDIUM — Rate limiter не відповідає задокументованому TokenBucket/adaptive scope
+
+- **Місце:** [`rate_limit.py:14-32`](<D:/Users/EV-06-03/Desktop/soundage/modules/sounddl/spotify/rate_limit.py#L14-L32>), [`client.py:135-137`](<D:/Users/EV-06-03/Desktop/soundage/modules/sounddl/spotify/client.py#L135-L137>); очікування — [`SOUNDDL_ARCHITECTURE.md:473`](<D:/Users/EV-06-03/Desktop/soundage/docs/sounddl/SOUNDDL_ARCHITECTURE.md#L473>), [`SOUNDDL_FILE_STRUCTURE.md:259`](<D:/Users/EV-06-03/Desktop/soundage/docs/sounddl/SOUNDDL_FILE_STRUCTURE.md#L259>); health — [`:435-438`](<D:/Users/EV-06-03/Desktop/soundage/docs/sounddl/SOUNDDL_ARCHITECTURE.md#L435-L438>).
+- **Що не так:** `SpotifyRateLimiter` — лише `asyncio.Semaphore(max_concurrent)` на окремий `SpotifyClient`. Немає token bucket/adaptive pacing на credential scope, немає запису health/cooldown у БД (ProviderManager не реалізований).
+- **Умова:** будь-яке навантаження, особливо кілька клієнтів/процесів із тими самими credentials.
+- **Наслідки:** до `max_concurrent_requests` запитів можуть стартувати одночасно без rate pacing; коoldown після quota діє лише для одного клієнта; масштабування множить кількість запитів і шанс 429.
+- **Виправлення:** реалізувати описаний локальний coordinator на credential scope або свідомо змінити документацію й прийняти risk; для повного health — реалізувати ProviderManager/БД у наступних фазах.
+
+- **Блокує Stage 5:** ні.
+- **Spotify docs:** [Quotas & Rate Limits](https://developer.spotify.com/personal/documentation/web-api/concepts/rate-limits-personal).
+
+### AUD-08 — MEDIUM — Відсутній `/artists/{id}/albums` і список альбомів артиста
+
+- **Місце:** [`resolvers/artists.py:15-22`](<D:/Users/EV-06-03/Desktop/soundage/modules/sounddl/spotify/resolvers/artists.py#L15-L22>) (лише `get_artist`), [`models.py:86-96`](<D:/Users/EV-06-03/Desktop/soundage/modules/sounddl/spotify/models.py#L86-L96>) (немає поля albums); очікування — [`SOUNDDL_ARCHITECTURE.md:138`](<D:/Users/EV-06-03/Desktop/soundage/docs/sounddl/SOUNDDL_ARCHITECTURE.md#L138>), [`:480`](<D:/Users/EV-06-03/Desktop/soundage/docs/sounddl/SOUNDDL_ARCHITECTURE.md#L480>), [`SOUNDDL_IMPLEMENTATION_PLAN.md:134`](<D:/Users/EV-06-03/Desktop/soundage/docs/sounddl/SOUNDDL_IMPLEMENTATION_PLAN.md#L134>).
+- **Що не так:** ArtistResolver повертає лише профіль артиста; публічний метод/endpoint для дискографії відсутній.
+- **Умова:** коли Search Engine/API очікує albums артиста згідно з архітектурою.
+- **Наслідки:** неповні artist metadata, неможливо отримати дискографію через цей модуль; функціональна прогалина щодо затвердженого плану, але не ламає track/album/playlist.
+- **Виправлення:** реалізувати пагінований `get_artist_albums`/resolver-модель або офіційно вилучити цю вимогу з документів.
+- **Блокує Stage 5:** ні для базового пошуку, так якщо Stage 5 вимагає artist discography.
+- **Spotify docs:** [Get Artist’s Albums](https://developer.spotify.com/personal/documentation/web-api/reference/get-an-artists-albums).
+
+### AUD-09 — MEDIUM — Redaction не покриває OAuth `code` і `state`
+
+- **Місце:** [`redaction.py:14-27`](<D:/Users/EV-06-03/Desktop/soundage/modules/sounddl/core/redaction.py#L14-L27>) (`_is_sensitive_key`), [`:39-51`](<D:/Users/EV-06-03/Desktop/soundage/modules/sounddl/core/redaction.py#L39-L51>) (`_KEY_VALUE_RE`); вимога — [`SOUNDDL_ARCHITECTURE.md:1324-1326`](<D:/Users/EV-06-03/Desktop/soundage/docs/sounddl/SOUNDDL_ARCHITECTURE.md#L1324-L1326>).
+- **Що не так:** списки ключів не містять `code` і `state`; `redact_text("callback?code=AUTHCODE123&state=STATE456&access_token=ACCESS789")` маскує лише `access_token`.
+- **Умова:** callback URL, query params або structured extra з `code`/`state` записуються в лог (типово для HTTP access log/обробника callback).
+- **Наслідки:** authorization code (короткоживучий, одноразовий) і CSRF state можуть потрапити в логи/моніторинг. У поточному коді прямих логів цих значень немає, тому це defense-in-depth дефект, але host-роутер його активує.
+- **Виправлення:** додати `code`/`state` до sensitive key/key-value patterns; подбати про false positives; додати тести redaction callback URL. Налаштувати redaction і для HTTP-логерів host-а.
+- **Блокує Stage 5:** ні, але бажано виправити до Stage 5 API/callback роботи.
+- **Spotify docs:** [Authorization Code with PKCE flow](https://developer.spotify.com/personal/documentation/web-api/concepts/authorization-code-pkce-flow) (state/code беруть участь у callback).
+
+### AUD-10 — MEDIUM — ProviderRegistry не перевіряє асинхронність/сигнатури методів
+
+- **Місце:** [`providers/registry.py:32-39`](<D:/Users/EV-06-03/Desktop/soundage/modules/sounddl/providers/registry.py#L32-L39>), [`:64-70`](<D:/Users/EV-06-03/Desktop/soundage/modules/sounddl/providers/registry.py#L64-L70>); [`providers/contracts.py:26-36`](<D:/Users/EV-06-03/Desktop/soundage/modules/sounddl/providers/contracts.py#L26-L36>).
+- **Що не так:** `@runtime_checkable` перевіряє лише наявність атрибута; `isinstance(SyncSearch(), SearchProvider)` дорівнює True, і registry успішно реєструє такий об’єкт із capability `search`.
+- **Умова:** плагін/адаптер реалізує метод синхронно або з неправильною сигнатурою.
+- **Наслідки:** registry приймає некоректний provider; Stage 5 Search Engine при `await provider.search(...)` отримає `TypeError`/неправильний результат. Capability-модель не виконує свою обіцянку валідації контракту.
+- **Виправлення:** для оголошених capability перевіряти `callable`, `inspect.iscoroutinefunction` та очікувані параметри; або ввести реєстрацію через типізовані factory-перевірки. Додати негативні тести registry.
+- **Блокує Stage 5:** формально ні для поточного Spotify, але це фундамент Provider Integration; доцільно виправити до Stage 5.
+- **Spotify docs:** не застосовується (внутрішній контракт).
+
+### AUD-11 — LOW — Некоректна HTTP 200 JSON-відповідь кешується до валідації
+
+- **Місце:** [`client.py:390-393`](<D:/Users/EV-06-03/Desktop/soundage/modules/sounddl/spotify/client.py#L390-L393>) (cache set до повернення), валідація — [`:60-75`](<D:/Users/EV-06-03/Desktop/soundage/modules/sounddl/spotify/client.py#L60-L75>), викликається після `_get_json` у `get_*`.
+- **Що не так:** `_get_json` кешує будь-який JSON-object при 200; endpoint-specific `_validate_response` виконується вже після цього. При невідповідності схемі запис залишається в кеші.
+- **Умова:** Spotify повернув 200 із неочікуваною/неповною схемою (тимчасова регресія API, помилка проксі тощо).
+- **Наслідки:** перший виклик дає `SpotifyInvalidResponseError`; наступні до 300 с можуть повертати ту саму помилку без нового запиту, навіть якщо API вже виправився. Підтверджено: 2 спроби → `api_calls=1`, cache містить 1 запис.
+- **Виправлення:** валідувати payload до `cache.set` або видаляти cache-запис при `ValidationError`; можна повторно запитати.
+- **Блокує Stage 5:** ні.
+- **Spotify docs:** не застосовується (стійкість клієнта).
+
+### AUD-12 — LOW — Пагінація не має жорсткого запобіжника від нескінченного `next`
+
+- **Місце:** [`resolvers/albums.py:31-47`](<D:/Users/EV-06-03/Desktop/soundage/modules/sounddl/spotify/resolvers/albums.py#L31-L47>), [`resolvers/playlists.py:32-50`](<D:/Users/EV-06-03/Desktop/soundage/modules/sounddl/spotify/resolvers/playlists.py#L32-L50>).
+- **Що не так:** цикли зупиняються на `next is None`, порожній сторінці або `page.total` (якщо truthy). Якщо некоректний upstream повертає непорожні items, `next != null` і `total=0`, offset зростає вічно; немає max pages/offset.
+- **Умова:** баг або компрометація API/proxy, нестандартна відповідь; на нормальних відповідях Spotify не проявляється.
+- **Наслідки:** нескінченні запити, витрата quota, зростання пам’яті до скасування задачі.
+- **Виправлення:** встановити максимальну кількість сторінок/offset, захист від повторного cursor, перевіряти узгодженість total/len; додати тест malformed pagination.
+- **Блокує Stage 5:** ні.
+- **Spotify docs:** не застосовується (захисна перевірка клієнта).
+
+### AUD-13 — LOW — Документація й код розійшлися
+
+- **Місце:** [`SOUNDDL_ARCHITECTURE.md:471-474`](<D:/Users/EV-06-03/Desktop/soundage/docs/sounddl/SOUNDDL_ARCHITECTURE.md#L471-L474>), [`:520-522`](<D:/Users/EV-06-03/Desktop/soundage/docs/sounddl/SOUNDDL_ARCHITECTURE.md#L520-L522>), [`:1315-1318`](<D:/Users/EV-06-03/Desktop/soundage/docs/sounddl/SOUNDDL_ARCHITECTURE.md#L1315-L1318>); [`SOUNDDL_FILE_STRUCTURE.md:242,257-260`](<D:/Users/EV-06-03/Desktop/soundage/docs/sounddl/SOUNDDL_FILE_STRUCTURE.md#L242>); [`bootstrap.py:1-6`](<D:/Users/EV-06-03/Desktop/soundage/modules/sounddl/bootstrap.py#L1-L6>); [`config/sounddl.providers.ini:17`](<D:/Users/EV-06-03/Desktop/soundage/config/sounddl.providers.ini#L17>).
+- **Що не так:** документи обіцяють серверний Authorization Code з Client Secret, TokenBucket/adaptive на credential scope, cache single-flight/negative cache, FernetVault/EnvSecretStore, partial warnings, redaction code/state; у коді цього немає (див. AUD-07, 08, 09, 11 та таблицю §8). Docstring bootstrap застарілий; `max_concurrent_requests` не задокументований.
+- **Умова:** використання документів як acceptance criteria або планування Stage 5.
+- **Наслідки:** помилкові очікування щодо поведінки/безпеки, оцінка Stage 3–4 за документами буде завищена.
+- **Виправлення:** або реалізувати обіцяне, або явно оновити документацію/додати ADR про звужений Stage 4 scope; не залишати суперечливі обіцянки.
+- **Блокує Stage 5:** ні.
+- **Spotify docs:** не застосовується (внутрішня документація).
+
+### AUD-14 — LOW — Тестові прогалини щодо критичних негативних сценаріїв
+
+- **Місце:** [`tests/sounddl/unit/test_spotify_auth.py`](<D:/Users/EV-06-03/Desktop/soundage/tests/sounddl/unit/test_spotify_auth.py>), [`tests/sounddl/integration/test_spotify_client.py`](<D:/Users/EV-06-03/Desktop/soundage/tests/sounddl/integration/test_spotify_client.py>), [`tests/sounddl/integration/test_spotify_resolvers.py`](<D:/Users/EV-06-03/Desktop/soundage/tests/sounddl/integration/test_spotify_resolvers.py>).
+- **Що не так:** немає постійних тестів на SecretStore get/set/delete errors, concurrent forced refresh, послідовні 401, initial missing `refresh_token`, malformed/infinite pagination, playlist 403/404, shutdown-hook errors, реальний host callback. Через це AUD-02, 04, 05, 11 не були виявлені основним прогоном.
+- **Умова:** регресії в цих шляхах залишаються непоміченими.
+- **Наслідки:** ризик пропустити дефекти безпеки/надійності; зелені тести не свідчать про повну готовність.
+- **Виправлення:** додати fault-injection тести та boundary tests; окремо opt-in live smoke (не в CI).
+- **Блокує Stage 5:** ні, але тестове покриття має бути розширено перед gate.
+- **Spotify docs:** не застосовується.
+
+### AUD-15 — INFO — Пакування не налаштоване/не перевірене
+
+- **Місце:** [`pyproject.toml:1-10`](<D:/Users/EV-06-03/Desktop/soundage/pyproject.toml#L1-L10>), [`:26-34`](<D:/Users/EV-06-03/Desktop/soundage/pyproject.toml#L26-L34>).
+- **Що спостерігається:** немає `[build-system]` і явної package discovery; `pip show soundage-sounddl-foundation` у `.venv` не знаходить пакет; тести використовують `pythonpath = ["."]`. Я не запускав встановлення/збірку через read-only, тому неможливість `pip install .` не є підтвердженим дефектом.
+- **Умова:** якщо host очікує встановлений wheel/editable package.
+- **Наслідки:** можливі проблеми імпорту при пакуванні, залежність від ручного sys.path.
+- **Виправлення:** додати коректний build backend/package configuration і перевірити wheel install у чистому середовищі після дозволу на зміни.
+- **Блокує Stage 5:** ні.
+- **Spotify docs:** не застосовується.
+
+---
+
+## 10. Рекомендації щодо виправлення
+
+### P0 — до продовження розробки
+
+1. **Вирішити D-1 / AUD-01:** підключити реальний Soundage host або офіційно перевизначити Stage 5 як standalone library. Потрібні реальний `bootstrap.register` call, host lifecycle, логер, SecretStore, OAuth callback, БД/ProviderAccount та інтеграційні тести.
+2. **Виправити AUD-02:** `SecretStore.delete` не можна ковтати. `disconnect()` має повертати помилку, якщо persistent токени не видалені; додати тест із failing store і сценарій повторного `get_access_token` після невдалого disconnect.
+
+### P1 — до Stage 5 / production OAuth
+
+3. Прибрати небезпечний автоматичний retry token POST (AUD-03); розмежувати pre-send connection failure і post-send ambiguity; не очищати refresh tokens при неоднозначній помилці.
+4. Зробити forced refresh справді single-flight: version/generation access token, одноразовий refresh на покоління (AUD-04).
+5. Після другого 401 інвалідувати user token / підіймати `SpotifyReauthenticationRequiredError`; для app token — auth-required/backoff, не repeating refresh на кожному запиті (AUD-05).
+6. Увімкнути jitter за замовчуванням і перевірити через factory-шлях без injected RNG (AUD-06).
+7. Перевіряти async-контракт provider-методів у registry до реєстрації (AUD-10).
+
+### P2 — архітектурна відповідність і якість
+
+8. Реалізувати або задокументовано звузити TokenBucket/adaptive rate limiter, cache single-flight/negative cache, partial warnings, Fernet/Env SecretStore fallback (AUD-07, AUD-13).
+9. Додати `/artists/{id}/albums` або вилучити цю вимогу з плану/архітектури (AUD-08).
+10. Доповнити redaction для `code`/`state`; додати redaction тести callback URL (AUD-09).
+11. Валідувати API-відповідь до кешування (AUD-11); обмежити pagination кількістю сторінок/offset (AUD-12).
+12. Додати відсутні fault-injection тести (AUD-14), оновити docstring/config docs, вирішити питання build-system/packaging (AUD-15).
+
+---
+
+## 11. Висновок про готовність до Stage 5
+
+- **Stage 3 Foundation:** **PASS WITH WARNINGS** як окрема host-agnostic бібліотека з добре продуманими типами, конфігурацією, lifecycle та registry. Але **інтеграція з реальним Soundage не виконана**; тому за критерієм фактичної Host Integration це **FAIL / BLOCKED**.
+- **Stage 4 Spotify Metadata Engine:** **FAIL.** Основна функціональність і API-сумісність є, але підтверджені дефекти OAuth-життєвого циклу, logout/SecretStore, retry-політик і single-flight refresh мають бути виправлені до готовності.
+- **Загальний статус:** **FAIL.**
+
+### Чи можна переходити до Stage 5 — Search Engine & Provider Integration без виправлень?
+
+**Ні.**
+
+**Обов’язкові блокери, які потрібно усунути першими:**
+
+1. **AUD-01 — відсутній реальний host.** Без нього Stage 5 не має фактичного Provider Integration, OAuth callback, БД і lifecycle.
+2. **AUD-02 — помилка видалення токенів із SecretStore не повинна бути silently ignored.** `disconnect()` має гарантовано повідомляти про невдачу; токени не мають лишатися придатними після logout.
+
+**Додатково до Stage 5 gate (не формальні блокери поточного Spotify, але пріоритетні виправлення):** AUD-03, AUD-04, AUD-05, AUD-06 і AUD-10. Після цих виправлень і повторного незалежного прогону тестів (включно з новими fault-injection тестами) Stage 5 може бути розглянутий повторно.
