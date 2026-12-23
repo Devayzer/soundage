@@ -1,0 +1,34 @@
+[project]
+name = "soundage-sounddl-foundation"
+version = "0.1.0"
+description = "SoundDL foundation module for Soundage"
+requires-python = ">=3.12"
+dependencies = [
+  "pydantic>=2.12,<3",
+  "httpx>=0.28,<2",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.4,<10",
+  "pytest-asyncio>=1.0,<2",
+  "mypy>=1.18,<2",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests/sounddl"]
+pythonpath = ["."]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+asyncio_default_test_loop_scope = "function"
+addopts = "-ra"
+
+[tool.mypy]
+python_version = "3.14"
+strict = true
+files = ["modules/sounddl", "tests/sounddl"]
+namespace_packages = true
+explicit_package_bases = true
+mypy_path = "."
+show_error_codes = true
+pretty = true
